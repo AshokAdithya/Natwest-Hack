@@ -95,8 +95,6 @@ router.post("/choose", async (req, res) => {
 
     const problemId = uuidv4();
 
-    console.log(project);
-
     await execute(
       `
   INSERT INTO project_problems

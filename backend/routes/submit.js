@@ -68,12 +68,6 @@ async function getReportText(url) {
 
     // Clean the extracted text
     const cleanedText = cleanText(data.text);
-    console.log("Cleaned Text (first 100 chars):", cleanedText.slice(0, 100));
-    console.log(
-      "Cleaned Text Size:",
-      Buffer.byteLength(cleanedText, "utf8"),
-      "bytes"
-    );
 
     return cleanedText;
   } catch (error) {
@@ -82,6 +76,7 @@ async function getReportText(url) {
   }
 }
 
+// ----------- Code Plagiarism ----------- //
 async function getCodeTextFromGithub(repoUrl) {
   const parts = repoUrl.replace("https://github.com/", "").split("/");
   const owner = parts[0];
@@ -107,40 +102,96 @@ async function getCodeTextFromGithub(repoUrl) {
   return allCode;
 }
 
-// Plagiarism report
+// ------------------ Plagiarism ------------------ //
+const checkPlagiarism = async (embedding, column, submissionId = null) => {
+  const query = submissionId
+    ? `SELECT submission_id, ${column} FROM project_submissions WHERE submission_status NOT IN (?, ?) AND ${column} IS NOT NULL AND submission_id != ?`
+    : `SELECT submission_id, ${column} FROM project_submissions WHERE submission_status NOT IN (?, ?) AND ${column} IS NOT NULL`;
+
+  // Execute the query with parameters
+  const existing = await execute(
+    query,
+    submissionId
+      ? ["rejected", "pending", submissionId]
+      : ["rejected", "pending"]
+  );
+  let highest = 0,
+    matchedId = null;
+
+  for (const row of existing) {
+    const existingEmbedding = JSON.parse(row[column.toUpperCase()]);
+    const similarity = cosineSimilarity(embedding, existingEmbedding);
+    if (similarity > highest) {
+      highest = similarity;
+      matchedId = row.SUBMISSION_ID;
+    }
+  }
+  return {
+    highestSimilarity: highest,
+    matchedSubmissionId: matchedId,
+    plagiarized: highest >= PLAGIARISM_THRESHOLD,
+  };
+};
+
+// ------------------ LLM Evaluation ------------------ //
+const evaluateWithLLM = async (reportUrl, codeRepoUrl, demoUrl) => {
+  const prompt = `
+You are a strict academic project evaluator. A student submitted:
+- Report: ${reportUrl}
+- Code Repo: ${codeRepoUrl}
+- Demo Video: ${demoUrl}
+
+Evaluate using this rubric (each item must be scored within its weight allocation, for a total of 100 points):
+- Problem Understanding & Motivation (0-20)
+- Innovation & Novelty (0-20)
+- Technical Depth & Implementation (0-25)
+- Code Quality & Maintainability (0-15)
+- Documentation & Presentation (0-20)
+
+Return JSON strictly as:
+{
+  "rubric": {
+    "problem_understanding_score": <float between 0 and 20>,
+    "novelty_score": <float between 0 and 20>,
+    "technical_depth_score": <float between 0 and 25>,
+    "code_quality_score": <float between 0 and 15>,
+    "documentation_score": <float between 0 and 20>
+  },
+  "feedback": "<professor-style detailed feedback>"
+}
+
+Ensure that the sum of rubric scores is always ≤ 100.
+`;
+
+  const model = gemini.getGenerativeModel({
+    model: "gemini-2.5-flash",
+    systemInstruction:
+      "You are an academic project evaluator. Provide strict JSON output.",
+    generationConfig: { responseMimeType: "application/json" },
+  });
+
+  const result = await model.generateContent(prompt);
+  return JSON.parse(result.response.text());
+};
+
+// Plagiarism endpoints
 router.post("/plagiarism/report", async (req, res) => {
   try {
-    const { reportUrl } = req.body;
-    if (!reportUrl)
-      return res
-        .status(400)
-        .json({ ok: false, error: "submissionId and reportUrl required" });
-
-    const reportText = await getReportText(reportUrl);
-    const embeddingRes = await embeddingModel.embedContent(reportText);
-    const newEmbedding = embeddingRes.embedding.values;
-
-    const existing = await execute(
-      `SELECT submission_id, report_embedding FROM project_submissions WHERE report_embedding IS NOT NULL`
+    if (!req.body.reportUrl)
+      return res.status(400).json({ ok: false, error: "reportUrl required" });
+    const text = await getReportText(req.body.reportUrl);
+    const embedding = (await embeddingModel.embedContent(text)).embedding
+      .values;
+    const reportPlagiarism = await checkPlagiarism(
+      embedding,
+      "report_embedding"
     );
-
-    let highestSimilarity = 0;
-    let matchedSubmissionId = null;
-
-    for (const row of existing) {
-      const existingEmbedding = JSON.parse(row.REPORT_EMBEDDING);
-      const similarity = cosineSimilarity(newEmbedding, existingEmbedding);
-      if (similarity > highestSimilarity) {
-        highestSimilarity = similarity;
-        matchedSubmissionId = row.SUBMISSION_ID;
-      }
-    }
-
-    let isPlagiarized = highestSimilarity >= PLAGIARISM_THRESHOLD;
-
-    res.json({ ok: true, plagiarism_score: highestSimilarity, isPlagiarized });
+    res.json({
+      ok: true,
+      plagiarism_score: reportPlagiarism.highestSimilarity,
+      isPlagiarized: reportPlagiarism.plagiarized,
+    });
   } catch (err) {
-    console.error("Report plagiarism error:", err);
     res.status(500).json({ ok: false, error: err.message });
   }
 });
@@ -148,113 +199,61 @@ router.post("/plagiarism/report", async (req, res) => {
 // Plagiarism: Code
 router.post("/plagiarism/code", async (req, res) => {
   try {
-    const { codeRepoUrl } = req.body;
-    if (!codeRepoUrl)
-      return res
-        .status(400)
-        .json({ ok: false, error: "submissionId and codeRepoUrl required" });
-
-    const codeText = await getCodeTextFromGithub(codeRepoUrl);
-    const embeddingRes = await embeddingModel.embedContent(codeText);
-    const codeEmbedding = embeddingRes.embedding.values;
-
-    const existing = await execute(
-      `SELECT submission_id, code_embedding FROM project_submissions WHERE code_embedding IS NOT NULL`
-    );
-
-    let highestSimilarity = 0;
-    let matchedSubmissionId = null;
-
-    for (const row of existing) {
-      const existingEmbedding = JSON.parse(row.CODE_EMBEDDING);
-      const similarity = cosineSimilarity(codeEmbedding, existingEmbedding);
-      if (similarity > highestSimilarity) {
-        highestSimilarity = similarity;
-        matchedSubmissionId = row.SUBMISSION_ID;
-      }
-    }
-
-    let isPlagiarized = highestSimilarity >= PLAGIARISM_THRESHOLD;
-
-    res.json({ ok: true, plagiarism_score: highestSimilarity, isPlagiarized });
+    if (!req.body.codeRepoUrl)
+      return res.status(400).json({ ok: false, error: "codeRepoUrl required" });
+    const text = await getCodeTextFromGithub(req.body.codeRepoUrl);
+    const embedding = (await embeddingModel.embedContent(text)).embedding
+      .values;
+    const codePlagiarism = await checkPlagiarism(embedding, "code_embedding");
+    res.json({
+      ok: true,
+      plagiarism_score: codePlagiarism.highestSimilarity,
+      isPlagiarized: codePlagiarism.plagiarized,
+    });
   } catch (err) {
-    console.error("Code plagiarism error:", err);
     res.status(500).json({ ok: false, error: err.message });
   }
 });
 
+// Submission endpoint
 router.post("/", async (req, res) => {
   try {
     const { studentId, problemId, codeRepoUrl, reportUrl, demoUrl } = req.body;
-
     if (!studentId || !problemId || !codeRepoUrl || !reportUrl || !demoUrl) {
-      return res.status(400).json({
-        ok: false,
-        message:
-          "Submission incomplete. Must include report, code repository, and demo.",
-      });
+      return res
+        .status(400)
+        .json({ ok: false, message: "Incomplete submission" });
     }
 
     const submissionId = uuidv4();
-
     const reportText = await getReportText(reportUrl);
-    const reportEmbeddingRes = await embeddingModel.embedContent(reportText);
-    const reportEmbedding = reportEmbeddingRes.embedding.values;
-
-    const existing = await execute(
-      `SELECT submission_id, report_embedding FROM project_submissions WHERE report_embedding IS NOT NULL`
-    );
-
-    let highestReportSimilarity = 0;
-    let matchedSubmissionId = null;
-
-    for (const row of existing) {
-      const existingEmbedding = JSON.parse(row.REPORT_EMBEDDING);
-      const similarity = cosineSimilarity(reportEmbedding, existingEmbedding);
-      if (similarity > highestReportSimilarity) {
-        highestReportSimilarity = similarity;
-        matchedSubmissionId = row.SUBMISSION_ID;
-      }
-    }
-
-    // 5️⃣ Determine plagiarism flag
-    const reportPlagiarized = highestReportSimilarity >= PLAGIARISM_THRESHOLD;
-
-    // --- 3️⃣ Code plagiarism ---
     const codeText = await getCodeTextFromGithub(codeRepoUrl);
-    const codeEmbeddingRes = await embeddingModel.embedContent(codeText);
-    const codeEmbedding = codeEmbeddingRes.embedding.values;
 
-    const existingCodes = await execute(
-      `SELECT submission_id, code_embedding FROM project_submissions WHERE submission_id != ? AND code_embedding IS NOT NULL`,
-      [submissionId]
+    const reportEmbedding = (await embeddingModel.embedContent(reportText))
+      .embedding.values;
+    const codeEmbedding = (await embeddingModel.embedContent(codeText))
+      .embedding.values;
+
+    const reportPlagiarism = await checkPlagiarism(
+      reportEmbedding,
+      "report_embedding"
     );
-
-    let highestCodeSimilarity = 0;
-    let matchedCodeId = null;
-
-    for (const row of existingCodes) {
-      const existingEmbedding = JSON.parse(row.CODE_EMBEDDING);
-      const similarity = cosineSimilarity(codeEmbedding, existingEmbedding);
-      if (similarity > highestCodeSimilarity) {
-        highestCodeSimilarity = similarity;
-        matchedCodeId = row.SUBMISSION_ID;
-      }
-    }
-
-    const codePlagiarized = highestCodeSimilarity >= PLAGIARISM_THRESHOLD;
+    const codePlagiarism = await checkPlagiarism(
+      codeEmbedding,
+      "code_embedding"
+    );
 
     const plagiarismTypes = [];
-    if (reportPlagiarized) plagiarismTypes.push("report");
-    if (codePlagiarized) plagiarismTypes.push("code");
+    if (reportPlagiarism.plagiarized) plagiarismTypes.push("report");
+    if (codePlagiarism.plagiarized) plagiarismTypes.push("code");
 
-    var submissionStatus = plagiarismTypes.length > 0 ? "rejected" : "pending";
+    let submissionStatus = plagiarismTypes.length > 0 ? "rejected" : "pending";
 
-    // --- 4️⃣ Store submission in DB ---
+    // Insert submission
     await execute(
       `INSERT INTO project_submissions 
-      (submission_id, student_id, problem_id, code_repo_url, report_url, demo_url, submission_status, report_embedding, code_embedding)
-      SELECT ?, ?, ?, ?, ?, ?, ?, TO_VARIANT(?), TO_VARIANT(?)`,
+        (submission_id, student_id, problem_id, code_repo_url, report_url, demo_url, submission_status, report_embedding, code_embedding)
+       SELECT ?, ?, ?, ?, ?, ?, ?, TO_VARIANT(?), TO_VARIANT(?)`,
       [
         submissionId,
         studentId,
@@ -268,6 +267,7 @@ router.post("/", async (req, res) => {
       ]
     );
 
+    // Insert plagiarism flags
     if (plagiarismTypes.length > 0) {
       const flagId = uuidv4();
       await execute(
@@ -276,12 +276,16 @@ router.post("/", async (req, res) => {
         [
           flagId,
           submissionId,
-          Math.max(highestReportSimilarity, highestCodeSimilarity),
-          reportPlagiarized ? matchedReportId : matchedCodeId,
+          Math.max(
+            reportPlagiarism.highestSimilarity,
+            codePlagiarism.highestSimilarity
+          ),
+          reportPlagiarism.plagiarized
+            ? reportPlagiarism.matchedSubmissionId
+            : codePlagiarism.matchedSubmissionId,
           JSON.stringify(plagiarismTypes),
         ]
       );
-
       return res.json({
         ok: true,
         submission_id: submissionId,
@@ -290,93 +294,28 @@ router.post("/", async (req, res) => {
       });
     }
 
-    // 2️⃣ Construct LLM prompt for evaluation
-    const prompt = `
-You are a strict academic project evaluator. A student submitted:
-- Report: ${reportUrl}
-- Code Repo: ${codeRepoUrl}
-- Demo Video: ${demoUrl}
-
-Evaluate using this rubric:
-- Problem Understanding & Motivation (20%)
-- Innovation & Novelty (20%)
-- Technical Depth & Implementation (25%)
-- Code Quality & Maintainability (15%)
-- Documentation & Presentation (20%)
-
-Return JSON strictly as:
-{
-  "problem_understanding_score": <float>,
-  "novelty_score": <float>,
-  "technical_depth_score": <float>,
-  "code_quality_score": <float>,
-  "documentation_score": <float>,
-  "feedback": "<professor-style detailed feedback>"
-}
-`;
-
-    // 3️⃣ Call Gemini LLM
-    const model = gemini.getGenerativeModel({
-      model: "gemini-2.5-flash",
-      systemInstruction:
-        "You are an academic project evaluator. Provide strict JSON output.",
-      generationConfig: { responseMimeType: "application/json" },
-    });
-
-    const result = await model.generateContent(prompt);
-    const evalJson = JSON.parse(result.response.text());
-
-    console.log("HII2");
-
-    // 4️⃣ Calculate total score
-    const totalScore =
-      evalJson.problem_understanding_score +
-      evalJson.novelty_score +
-      evalJson.technical_depth_score +
-      evalJson.code_quality_score +
-      evalJson.documentation_score;
-
-    // 5️⃣ Determine submission status
+    // Evaluate with LLM
+    const evalJson = await evaluateWithLLM(reportUrl, codeRepoUrl, demoUrl);
+    const totalScore = Object.values(evalJson.rubric).reduce(
+      (a, b) => a + b,
+      0
+    );
     submissionStatus = totalScore < MIN_TOTAL_SCORE ? "rejected" : "evaluated";
 
-    const evaluationId = uuidv4();
     const scoreId = uuidv4();
-    const feedbackId = uuidv4();
-
-    console.log("HII3");
-
-    console.log(scoreId, submissionId, totalScore, JSON.stringify(evalJson));
-
-    const rubricJson = {
-      problem_understanding: evalJson.problem_understanding_score,
-      novelty: evalJson.novelty_score,
-      technical_depth: evalJson.technical_depth_score,
-      code_quality: evalJson.code_quality_score,
-      documentation: evalJson.documentation_score,
-    };
-
-    const rubricBreakdown = JSON.stringify(rubricJson);
-
-    // 6️⃣ Save scores
     await execute(
       `INSERT INTO project_scores (score_id, submission_id, total_score, rubric_breakdown)
-        SELECT ?, ?, ?, TO_VARIANT(?)
-        `,
-      [scoreId, submissionId, totalScore, rubricBreakdown]
+       SELECT ?, ?, ?, TO_VARIANT(?)`,
+      [scoreId, submissionId, totalScore, JSON.stringify(evalJson.rubric)]
     );
 
-    console.log("HII4");
-
-    // 7️⃣ Save feedback
+    const feedbackId = uuidv4();
     await execute(
       `INSERT INTO project_feedback (feedback_id, submission_id, feedback_text)
        SELECT ?, ?, ?`,
       [feedbackId, submissionId, evalJson.feedback]
     );
 
-    console.log("HII5");
-
-    // 8️⃣ Update submission status
     await execute(
       "UPDATE project_submissions SET submission_status=? WHERE submission_id=?",
       [submissionStatus, submissionId]
@@ -384,13 +323,183 @@ Return JSON strictly as:
 
     res.json({
       ok: true,
-      evaluation_id: evaluationId,
+      evaluation_id: uuidv4(),
       total_score: totalScore,
       submission_status: submissionStatus,
       breakdown: evalJson,
     });
   } catch (err) {
     console.error("Evaluation error:", err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// Update submission with plagiarism check and LLM feedback
+router.put("/update", async (req, res) => {
+  try {
+    const {
+      submissionId,
+      studentId,
+      problemId,
+      codeRepoUrl,
+      reportUrl,
+      demoUrl,
+    } = req.body;
+
+    if (
+      !submissionId ||
+      !studentId ||
+      !problemId ||
+      !codeRepoUrl ||
+      !reportUrl ||
+      !demoUrl
+    ) {
+      return res.status(400).json({
+        ok: false,
+        message:
+          "Submission incomplete. Must include submissionId, report, code repository, and demo.",
+      });
+    }
+
+    // 1️⃣ Fetch and embed report & code
+    const reportText = await getReportText(reportUrl);
+    const codeText = await getCodeTextFromGithub(codeRepoUrl);
+
+    const reportEmbedding = (await embeddingModel.embedContent(reportText))
+      .embedding.values;
+    const codeEmbedding = (await embeddingModel.embedContent(codeText))
+      .embedding.values;
+
+    // 2️⃣ Check plagiarism
+    const reportPlagiarism = await checkPlagiarism(
+      reportEmbedding,
+      "report_embedding",
+      submissionId
+    );
+    const codePlagiarism = await checkPlagiarism(
+      codeEmbedding,
+      "code_embedding",
+      submissionId
+    );
+
+    const plagiarismTypes = [];
+    if (reportPlagiarism.plagiarized) plagiarismTypes.push("report");
+    if (codePlagiarism.plagiarized) plagiarismTypes.push("code");
+
+    let submissionStatus = plagiarismTypes.length > 0 ? "rejected" : "pending";
+
+    // 3️⃣ Update submission record
+    await execute(
+      `UPDATE project_submissions SET 
+        student_id=?,
+        problem_id=?,
+        code_repo_url=?,
+        report_url=?,
+        demo_url=?,
+        submission_status=?,
+        report_embedding=TO_VARIANT(?),
+        code_embedding=TO_VARIANT(?)
+       WHERE submission_id=?`,
+      [
+        studentId,
+        problemId,
+        codeRepoUrl,
+        reportUrl,
+        demoUrl,
+        submissionStatus,
+        JSON.stringify(reportEmbedding),
+        JSON.stringify(codeEmbedding),
+        submissionId,
+      ]
+    );
+
+    // 4️⃣ Update or insert plagiarism flag
+    if (plagiarismTypes.length > 0) {
+      const existingFlag = await execute(
+        `SELECT flag_id FROM plagiarism_flags WHERE submission_id=?`,
+        [submissionId]
+      );
+      const similarityScore = Math.max(
+        reportPlagiarism.highestSimilarity,
+        codePlagiarism.highestSimilarity
+      );
+      const matchedId = reportPlagiarism.plagiarized
+        ? reportPlagiarism.matchedSubmissionId
+        : codePlagiarism.matchedSubmissionId;
+
+      if (existingFlag.length > 0) {
+        await execute(
+          `UPDATE plagiarism_flags SET similarity_score=?, matched_submission_id=?, type=TO_VARIANT(?) WHERE submission_id=?`,
+          [
+            similarityScore,
+            matchedId,
+            JSON.stringify(plagiarismTypes),
+            submissionId,
+          ]
+        );
+      } else {
+        const flagId = uuidv4();
+        await execute(
+          `INSERT INTO plagiarism_flags (flag_id, submission_id, similarity_score, matched_submission_id, type)
+           SELECT ?, ?, ?, ?, TO_VARIANT(?)`,
+          [
+            flagId,
+            submissionId,
+            similarityScore,
+            matchedId,
+            JSON.stringify(plagiarismTypes),
+          ]
+        );
+      }
+    } else {
+      // Remove flag if no plagiarism
+      await execute(`DELETE FROM plagiarism_flags WHERE submission_id=?`, [
+        submissionId,
+      ]);
+    }
+
+    // 5️⃣ If no plagiarism, evaluate with LLM
+    let totalScore = 0;
+    let evalJson = null;
+    if (plagiarismTypes.length === 0) {
+      evalJson = await evaluateWithLLM(reportUrl, codeRepoUrl, demoUrl);
+      totalScore = Object.values(evalJson.rubric).reduce((a, b) => a + b, 0);
+      submissionStatus =
+        totalScore < MIN_TOTAL_SCORE ? "rejected" : "evaluated";
+
+      // Save scores
+      const scoreId = uuidv4();
+      await execute(
+        `INSERT INTO project_scores (score_id, submission_id, total_score, rubric_breakdown)
+         SELECT ?, ?, ?, TO_VARIANT(?)`,
+        [scoreId, submissionId, totalScore, JSON.stringify(evalJson.rubric)]
+      );
+
+      // Save feedback
+      const feedbackId = uuidv4();
+      await execute(
+        `INSERT INTO project_feedback (feedback_id, submission_id, feedback_text)
+         SELECT ?, ?, ?`,
+        [feedbackId, submissionId, evalJson.feedback]
+      );
+
+      // Update submission status
+      await execute(
+        "UPDATE project_submissions SET submission_status=? WHERE submission_id=?",
+        [submissionStatus, submissionId]
+      );
+    }
+
+    res.json({
+      ok: true,
+      submission_id: submissionId,
+      submission_status: submissionStatus,
+      plagiarism_detected: plagiarismTypes,
+      total_score: totalScore,
+      breakdown: evalJson,
+    });
+  } catch (err) {
+    console.error("Update submission error:", err);
     res.status(500).json({ ok: false, error: err.message });
   }
 });
