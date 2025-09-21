@@ -1,0 +1,5 @@
+backend/snowflake.log
+backend/temp.js
+backend/.env
+backend/tmp
+backend/node_modules
